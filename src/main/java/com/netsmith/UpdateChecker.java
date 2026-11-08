@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
@@ -29,6 +30,9 @@ import java.security.Provider;
 import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -48,11 +52,25 @@ public final class UpdateChecker {
     private static final String SETTING_AUTO_CHECK = "update.autoCheck";
     private static final long AUTO_CHECK_INTERVAL_SECONDS = 24 * 60 * 60L;
 
+    /**
+     * GitHub 公共代理镜像（前缀形式），直连不可达时依次回退。
+     * 也可通过设置项 update.mirror 配置自定义镜像（排在公共镜像之前）。
+     */
+    private static final String[] MIRROR_PREFIXES = {
+            "https://gh-proxy.com/",
+            "https://ghfast.top/",
+            "https://gh.llkk.cc/",
+    };
+    private static final String SETTING_MIRROR = "update.mirror";
+
     private static final String USER_AGENT =
             "NetSmith-Updater/" + VersionInfo.getVersion() + " (+" + RELEASES_PAGE_URL + ")";
 
     private static final int CONNECT_TIMEOUT_MS = 20_000;
     private static final int READ_TIMEOUT_MS = 20_000;
+    /** 检查更新探测用较短超时：直连不可达时快速切换到镜像，避免长时间无响应 */
+    private static final int PROBE_CONNECT_TIMEOUT_MS = 8_000;
+    private static final int PROBE_READ_TIMEOUT_MS = 10_000;
 
     private static final ExecutorService POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "update-checker");
@@ -90,14 +108,26 @@ public final class UpdateChecker {
         public final String downloadUrl;
         public final String releaseNotes;
         public final String htmlUrl;
+        /** 本次检查命中的镜像前缀（null 表示 GitHub 直连），下载安装包时优先沿用 */
+        public final String mirrorPrefix;
 
         UpdateInfo(String version, String releaseDate, String downloadUrl,
                    String releaseNotes, String htmlUrl) {
+            this(version, releaseDate, downloadUrl, releaseNotes, htmlUrl, null);
+        }
+
+        private UpdateInfo(String version, String releaseDate, String downloadUrl,
+                           String releaseNotes, String htmlUrl, String mirrorPrefix) {
             this.version = version;
             this.releaseDate = releaseDate;
             this.downloadUrl = downloadUrl;
             this.releaseNotes = releaseNotes;
             this.htmlUrl = htmlUrl;
+            this.mirrorPrefix = mirrorPrefix;
+        }
+
+        UpdateInfo withMirror(String prefix) {
+            return new UpdateInfo(version, releaseDate, downloadUrl, releaseNotes, htmlUrl, prefix);
         }
     }
 
@@ -163,56 +193,132 @@ public final class UpdateChecker {
 
     public static CheckResult checkSync() {
         String current = VersionInfo.getVersion();
-        HttpURLConnection conn = null;
-        try {
-            conn = openConnection(API_URL);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Accept", "application/vnd.github+json");
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.connect();
+        String lastError = null;
+        for (String[] attempt : apiCandidates()) {
+            String endpoint = attempt[0];
+            String mirror = attempt[1]; // null 表示 GitHub 直连
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection(endpoint, PROBE_CONNECT_TIMEOUT_MS, PROBE_READ_TIMEOUT_MS);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", USER_AGENT);
+                conn.connect();
 
-            int code = conn.getResponseCode();
-            if (code == 404) {
-                return CheckResult.ok(null, current, current);
-            }
-            if (code != 200) {
-                return CheckResult.error(current, "GitHub 接口返回状态码 " + code
-                        + (code == 403 ? " (可能触发了速率限制，请稍后再试)" : ""));
-            }
+                int code = conn.getResponseCode();
+                if (code == 404) {
+                    return CheckResult.ok(null, current, current);
+                }
+                if (code != 200) {
+                    lastError = sourceLabel(endpoint) + " 返回状态码 " + code
+                            + (code == 403 ? "（可能触发了速率限制）" : "");
+                    continue;
+                }
 
-            String body = readResponse(conn);
-            UpdateInfo info = parseRelease(body);
-            if (info == null || info.downloadUrl == null) {
-                return CheckResult.error(current, "未在最新 Release 中找到 .exe 安装包");
-            }
-            // 只有成功获取到有效 Release 信息才更新"上次检查时间"，
-            // 避免网络抖动/限流后 24 小时内不再自动检查
-            ConfigStore.setSetting(SETTING_LAST_CHECK, String.valueOf(System.currentTimeMillis() / 1000L));
-            boolean newer = isNewer(info.version, current);
-            return CheckResult.ok(newer ? info : null, current, info.version);
-        } catch (javax.net.ssl.SSLException e) {
-            String msg = e.getMessage() != null ? e.getMessage() : "";
-            if (msg.contains("PKIX") || msg.contains("certificate") || msg.contains("CertPath")
-                    || msg.contains("certificate_unknown")) {
-                return CheckResult.error(current,
-                        "无法安全连接到更新服务器：证书验证失败。\n\n"
-                        + "可能原因：\n"
-                        + "  • 系统证书库不完整或过期\n"
-                        + "  • 企业网络代理 SSL 检查\n"
-                        + "  • 系统时间不正确\n\n"
-                        + "技术详情：" + msg);
-            }
-            return CheckResult.error(current, "网络请求失败: " + msg);
-        } catch (Exception e) {
-            return CheckResult.error(current, "网络请求失败: " + e.getMessage());
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+                String body = readResponse(conn);
+                if (!body.startsWith("{")) {
+                    // 镜像异常时可能返回 HTML 错误页，不能当作有效 Release 数据
+                    lastError = sourceLabel(endpoint) + " 返回了非 JSON 数据";
+                    continue;
+                }
+                UpdateInfo info = parseRelease(body);
+                if (info == null || info.downloadUrl == null) {
+                    return CheckResult.error(current, "未在最新 Release 中找到 .exe 安装包");
+                }
+                // 只有成功获取到有效 Release 信息才更新"上次检查时间"，
+                // 避免网络抖动/限流后 24 小时内不再自动检查
+                ConfigStore.setSetting(SETTING_LAST_CHECK, String.valueOf(System.currentTimeMillis() / 1000L));
+                boolean newer = isNewer(info.version, current);
+                return CheckResult.ok(newer ? info.withMirror(mirror) : null, current, info.version);
+            } catch (javax.net.ssl.SSLException e) {
+                String msg = e.getMessage() != null ? e.getMessage() : "";
+                lastError = sourceLabel(endpoint) + " 安全连接失败: " + msg;
+                if (msg.contains("PKIX") || msg.contains("certificate") || msg.contains("CertPath")
+                        || msg.contains("certificate_unknown")) {
+                    lastError += "\n（证书验证失败：可能为系统证书库不完整、企业代理 SSL 检查或系统时间不正确）";
+                }
+            } catch (Exception e) {
+                lastError = sourceLabel(endpoint) + " 连接失败: " + e.getMessage();
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }
+        // API 全部失败后的兜底：通过 releases/latest 页面（直连或镜像）解析最新版本号，
+        // 按命名约定拼接安装包地址。不依赖 api.github.com，公共文件代理普遍支持。
+        CheckResult fallback = checkViaLatestPage(current);
+        if (fallback != null) {
+            return fallback;
+        }
+        return CheckResult.error(current,
+                "无法连接更新服务器（已依次尝试 GitHub 直连、镜像源与发布页探测）\n\n最后错误：\n" + lastError
+                        + "\n\n请检查本机网络/代理设置后重试");
+    }
+
+    /**
+     * 无 API 兜底检查：请求 releases/latest，跟随重定向后从最终 URL 或页面内容
+     * 提取 /releases/tag/<tag>，再按 NetSmith-<version>.exe 命名约定构造下载地址。
+     */
+    private static CheckResult checkViaLatestPage(String current) {
+        List<String[]> attempts = new ArrayList<>();
+        attempts.add(new String[]{RELEASES_PAGE_URL, null});
+        String custom = normalizeMirror(ConfigStore.getSetting(SETTING_MIRROR, ""));
+        if (custom != null) {
+            attempts.add(new String[]{custom + RELEASES_PAGE_URL, custom});
+        }
+        for (String mirror : MIRROR_PREFIXES) {
+            if (!mirror.equals(custom)) {
+                attempts.add(new String[]{mirror + RELEASES_PAGE_URL, mirror});
+            }
+        }
+
+        for (String[] attempt : attempts) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection(attempt[0], PROBE_CONNECT_TIMEOUT_MS, PROBE_READ_TIMEOUT_MS);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", USER_AGENT);
+                conn.connect();
+                if (conn.getResponseCode() != 200) {
+                    continue;
+                }
+                String tag = extractTag(conn.getURL().toString());
+                if (tag == null) {
+                    tag = extractTag(readResponse(conn));
+                }
+                if (tag == null) {
+                    continue;
+                }
+                String version = tag.startsWith("v") || tag.startsWith("V")
+                        ? tag.substring(1) : tag;
+                String downloadUrl = "https://github.com/" + REPO_OWNER + "/" + REPO_NAME
+                        + "/releases/download/" + tag + "/NetSmith-" + version + ".exe";
+                UpdateInfo info = new UpdateInfo(version, "", downloadUrl, "", RELEASES_PAGE_URL)
+                        .withMirror(attempt[1]);
+                ConfigStore.setSetting(SETTING_LAST_CHECK,
+                        String.valueOf(System.currentTimeMillis() / 1000L));
+                boolean newer = isNewer(version, current);
+                return CheckResult.ok(newer ? info : null, current, version);
+            } catch (Exception ignored) {
+                // 该入口失败则尝试下一个
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 从 URL 或 HTML 文本中提取 /releases/tag/<tag> 中的 tag */
+    private static String extractTag(String text) {
+        if (text == null) {
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("/releases/tag/([A-Za-z0-9._\\-]+)").matcher(text);
+        return m.find() ? m.group(1) : null;
     }
 
     private static void handleResult(Window owner, CheckResult result, boolean manual, Consumer<String> statusCallback) {
@@ -248,6 +354,9 @@ public final class UpdateChecker {
         if (!date.isEmpty()) {
             sb.append("<b>发布日期:</b> ").append(escape(date)).append("<br>");
         }
+        if (info.mirrorPrefix != null) {
+            sb.append("<b>更新源:</b> ").append(escape(sourceLabel(info.mirrorPrefix + info.downloadUrl))).append("<br>");
+        }
         sb.append("<br><b>更新内容:</b><br>");
         String notes = info.releaseNotes == null ? "" : info.releaseNotes.trim();
         if (notes.isEmpty()) {
@@ -269,7 +378,8 @@ public final class UpdateChecker {
         if (choice == 0) {
             downloadAndInstall(owner, info, statusCallback);
         } else if (choice == 2) {
-            openInBrowser(info.htmlUrl);
+            // GitHub 直连不可达时经镜像打开发布页（浏览器可自动通过镜像的 JS 验证）
+            openInBrowser(info.mirrorPrefix != null ? info.mirrorPrefix + info.htmlUrl : info.htmlUrl);
         }
     }
 
@@ -374,67 +484,110 @@ public final class UpdateChecker {
 
         POOL.execute(() -> {
             Path tempFile = null;
-            HttpURLConnection conn = null;
             try {
                 tempFile = Files.createTempFile("ipcalc_update_", ".exe");
                 final Path target = tempFile;
 
-                conn = openConnection(info.downloadUrl);
-                connRef[0] = conn;
-                conn.setRequestMethod("GET");
-                conn.setRequestProperty("User-Agent", USER_AGENT);
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(60_000);
-                conn.setInstanceFollowRedirects(true);
-                conn.connect();
-                if (cancelled.get()) return;
+                // 候选下载源：检查更新命中的镜像优先，其后 GitHub 直连与其余镜像依次兜底
+                List<String> candidates = downloadCandidates(info);
+                boolean downloaded = false;
+                IOException lastError = null;
 
-                int code = conn.getResponseCode();
-                if (code != 200) {
-                    throw new IOException("下载失败，HTTP 状态码: " + code);
-                }
+                for (String candidateUrl : candidates) {
+                    if (cancelled.get()) return;
+                    String source = sourceLabel(candidateUrl);
+                    SwingUtilities.invokeLater(() -> {
+                        progressBar.setIndeterminate(false);
+                        progressBar.setValue(0);
+                        progressBar.setString("正在连接 " + source + " ...");
+                        statusLabel.setText("下载新版本 v" + info.version + "（" + source + "）");
+                    });
 
-                String clHeader = conn.getHeaderField("Content-Length");
-                final long contentLength;
-                long tmpLen = -1L;
-                if (clHeader != null) {
+                    HttpURLConnection conn = null;
                     try {
-                        tmpLen = Long.parseLong(clHeader.trim());
-                    } catch (NumberFormatException ignored) {}
-                }
-                contentLength = tmpLen;
-                dlState[1] = contentLength;
+                        conn = openConnection(candidateUrl, CONNECT_TIMEOUT_MS, 60_000);
+                        connRef[0] = conn;
+                        conn.setRequestMethod("GET");
+                        conn.setRequestProperty("User-Agent", USER_AGENT);
+                        conn.connect();
+                        if (cancelled.get()) return;
 
-                try (InputStream in = conn.getInputStream();
-                     OutputStream out = Files.newOutputStream(target,
-                             java.nio.file.StandardOpenOption.CREATE,
-                             java.nio.file.StandardOpenOption.WRITE,
-                             java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
-                    byte[] buffer = new byte[64 * 1024];
-                    long total = 0;
-                    long lastUiTime = 0;
-                    int n;
-                    while ((n = in.read(buffer)) != -1) {
-                        if (cancelled.get()) { in.close(); return; }
-                        out.write(buffer, 0, n);
-                        total += n;
-                        dlState[0] = total;
-                        // 节流 UI 更新：距上次刷新 ≥100ms 才 invokeLater，避免淹没 EDT
-                        long now = System.nanoTime();
-                        if (now - lastUiTime < 100_000_000L) continue;
-                        lastUiTime = now;
-                        final long done = total;
-                        SwingUtilities.invokeLater(() -> {
-                            if (contentLength > 0) {
-                                int pct = (int) Math.min(100, done * 100 / contentLength);
-                                progressBar.setValue(pct);
-                                progressBar.setString(pct + "%  (" + formatSize(done) + " / " + formatSize(contentLength) + ")");
-                            } else {
-                                progressBar.setIndeterminate(true);
-                                progressBar.setString("已下载 " + formatSize(done));
+                        int code = conn.getResponseCode();
+                        if (code != 200) {
+                            throw new IOException("HTTP 状态码 " + code);
+                        }
+
+                        String clHeader = conn.getHeaderField("Content-Length");
+                        long contentLength = -1L;
+                        if (clHeader != null) {
+                            try {
+                                contentLength = Long.parseLong(clHeader.trim());
+                            } catch (NumberFormatException ignored) {}
+                        }
+                        dlState[1] = contentLength;
+
+                        try (InputStream raw = conn.getInputStream();
+                             PushbackInputStream in = new PushbackInputStream(raw, 2);
+                             OutputStream out = Files.newOutputStream(target,
+                                     java.nio.file.StandardOpenOption.CREATE,
+                                     java.nio.file.StandardOpenOption.WRITE,
+                                     java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+                            // PE 魔数校验：镜像返回 JS 验证页/错误页时及时切换到下一个源，
+                            // 避免把 HTML 当作安装包下载
+                            byte[] magic = in.readNBytes(2);
+                            in.unread(magic);
+                            if (magic.length < 2 || magic[0] != 'M' || magic[1] != 'Z') {
+                                throw new IOException("返回内容不是有效的安装包（可能为镜像验证页）");
                             }
-                        });
+                            byte[] buffer = new byte[64 * 1024];
+                            long total = 0;
+                            long lastUiTime = 0;
+                            int n;
+                            while ((n = in.read(buffer)) != -1) {
+                                if (cancelled.get()) throw new IOException("下载已取消");
+                                out.write(buffer, 0, n);
+                                total += n;
+                                dlState[0] = total;
+                                // 节流 UI 更新：距上次刷新 ≥100ms 才 invokeLater，避免淹没 EDT
+                                long now = System.nanoTime();
+                                if (now - lastUiTime < 100_000_000L) continue;
+                                lastUiTime = now;
+                                final long done = total;
+                                final long len = contentLength;
+                                SwingUtilities.invokeLater(() -> {
+                                    if (len > 0) {
+                                        int pct = (int) Math.min(100, done * 100 / len);
+                                        progressBar.setValue(pct);
+                                        progressBar.setString(pct + "%  (" + formatSize(done) + " / " + formatSize(len) + ")");
+                                    } else {
+                                        progressBar.setIndeterminate(true);
+                                        progressBar.setString("已下载 " + formatSize(done));
+                                    }
+                                });
+                            }
+                        }
+                        downloaded = true;
+                        break;
+                    } catch (IOException ex) {
+                        if (cancelled.get()) {
+                            try { Files.deleteIfExists(target); } catch (IOException ignored) {}
+                            return;
+                        }
+                        lastError = ex;
+                        // 重置进度，切换到下一个下载源重新下载
+                        dlState[0] = 0;
+                        dlState[1] = -1;
+                        System.err.println("UpdateChecker: " + source + " 下载失败 - " + ex.getMessage());
+                    } finally {
+                        connRef[0] = null;
+                        if (conn != null) {
+                            conn.disconnect();
+                        }
                     }
+                }
+
+                if (!downloaded) {
+                    throw lastError != null ? lastError : new IOException("所有下载源均不可用");
                 }
 
                 speedTimer.stop();
@@ -492,10 +645,6 @@ public final class UpdateChecker {
                 if (toDelete != null) {
                     try { Files.deleteIfExists(toDelete); } catch (IOException ignored) {}
                 }
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
             }
         });
 
@@ -522,10 +671,14 @@ public final class UpdateChecker {
     }
 
     private static HttpURLConnection openConnection(String urlStr) throws IOException {
+        return openConnection(urlStr, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+    }
+
+    private static HttpURLConnection openConnection(String urlStr, int connectTimeout, int readTimeout) throws IOException {
         URL url = URI.create(urlStr).toURL();
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setConnectTimeout(connectTimeout);
+        conn.setReadTimeout(readTimeout);
         conn.setInstanceFollowRedirects(true);
 
         if (conn instanceof HttpsURLConnection) {
@@ -621,6 +774,52 @@ public final class UpdateChecker {
             }
         }
         return null;
+    }
+
+    /** 检查更新的候选接口：GitHub 直连优先，其后自定义镜像与公共镜像依次回退 */
+    private static List<String[]> apiCandidates() {
+        List<String[]> list = new ArrayList<>();
+        list.add(new String[]{API_URL, null});
+        String custom = normalizeMirror(ConfigStore.getSetting(SETTING_MIRROR, ""));
+        if (custom != null) {
+            list.add(new String[]{custom + API_URL, custom});
+        }
+        for (String mirror : MIRROR_PREFIXES) {
+            if (mirror.equals(custom)) continue;
+            list.add(new String[]{mirror + API_URL, mirror});
+        }
+        return list;
+    }
+
+    /** 安装包下载候选地址：检查更新命中的镜像优先，其次 GitHub 直连，再自定义/公共镜像兜底 */
+    private static List<String> downloadCandidates(UpdateInfo info) {
+        LinkedHashSet<String> urls = new LinkedHashSet<>();
+        if (info.mirrorPrefix != null) {
+            urls.add(info.mirrorPrefix + info.downloadUrl);
+        }
+        urls.add(info.downloadUrl);
+        String custom = normalizeMirror(ConfigStore.getSetting(SETTING_MIRROR, ""));
+        if (custom != null) {
+            urls.add(custom + info.downloadUrl);
+        }
+        for (String mirror : MIRROR_PREFIXES) {
+            urls.add(mirror + info.downloadUrl);
+        }
+        return new ArrayList<>(urls);
+    }
+
+    private static String normalizeMirror(String value) {
+        if (value == null) return null;
+        String v = value.trim();
+        if (v.isEmpty()) return null;
+        return v.endsWith("/") ? v : v + "/";
+    }
+
+    /** 下载/检查来源的可读名称：GitHub 官方 或 镜像 <host> */
+    private static String sourceLabel(String url) {
+        String host = URI.create(url).getHost();
+        if (host == null) return "未知来源";
+        return host.endsWith("github.com") ? "GitHub 官方" : "镜像 " + host;
     }
 
     private static String readResponse(HttpURLConnection conn) throws IOException {
