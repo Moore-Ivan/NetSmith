@@ -97,7 +97,6 @@ public class NumberBaseConverter extends JDialog {
 
         // 错误提示
         errorLabel = new JLabel("");
-        errorLabel.setForeground(Color.RED);
         errorLabel.setFont(errorLabel.getFont().deriveFont(12f));
         gbc.gridx = 0;
         gbc.gridy = 1;
@@ -175,7 +174,7 @@ public class NumberBaseConverter extends JDialog {
     private void convert() {
         String input = inputField.getText().trim();
         if (input.isEmpty()) {
-            errorLabel.setText("请输入要转换的数值");
+            showMessage("请输入要转换的数值", true);
             resultField.setText("");
             return;
         }
@@ -186,7 +185,7 @@ public class NumberBaseConverter extends JDialog {
         // 拒绝带符号的输入：BigInteger 会接受 "+"/"-" 前缀，
         // 负数经 formatBinary/前缀拼接后会产生错乱结果（如 000-1010）
         if (input.startsWith("+") || input.startsWith("-")) {
-            errorLabel.setText("不支持正负号，请输入非负数值");
+            showMessage("不支持正负号，请输入非负数值", true);
             resultField.setText("");
             return;
         }
@@ -205,12 +204,21 @@ public class NumberBaseConverter extends JDialog {
             }
 
             resultField.setText(result);
-            errorLabel.setText("");
+            showMessage("", false);
 
         } catch (NumberFormatException e) {
-            errorLabel.setText("无效的" + getBaseName(fromBase) + "格式");
+            showMessage("无效的" + getBaseName(fromBase) + "格式", true);
             resultField.setText("");
         }
+    }
+
+    /** 统一设置提示：错误用错误色，成功/清空用正常前景色（避免成功提示显示为红色） */
+    private void showMessage(String message, boolean isError) {
+        errorLabel.setText(message);
+        Color normal = UIManager.getColor("Label.foreground");
+        errorLabel.setForeground(isError
+                ? ThemeManager.error()
+                : (normal != null ? normal : Color.BLACK));
     }
 
     private String formatBinary(String binary) {
@@ -255,18 +263,18 @@ public class NumberBaseConverter extends JDialog {
     private void copyResult() {
         String result = resultField.getText().trim();
         if (result.isEmpty()) {
-            errorLabel.setText("没有可复制的结果");
+            showMessage("没有可复制的结果", true);
             return;
         }
         java.awt.Toolkit.getDefaultToolkit().getSystemClipboard()
             .setContents(new java.awt.datatransfer.StringSelection(result), null);
-        errorLabel.setText("结果已复制到剪贴板");
+        showMessage("结果已复制到剪贴板", false);
     }
 
     private void clearAll() {
         inputField.setText("");
         resultField.setText("");
-        errorLabel.setText("");
+        showMessage("", false);
         inputField.requestFocus();
     }
 

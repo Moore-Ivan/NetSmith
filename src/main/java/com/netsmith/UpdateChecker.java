@@ -207,7 +207,13 @@ public final class UpdateChecker {
 
                 int code = conn.getResponseCode();
                 if (code == 404) {
-                    return CheckResult.ok(null, current, current);
+                    // 直连 GitHub 返回 404 说明仓库/Release 确实不存在，可直接判定为已是最新；
+                    // 镜像返回 404 可能只是该镜像不支持 API 转发，应继续尝试后续源
+                    if (mirror == null) {
+                        return CheckResult.ok(null, current, current);
+                    }
+                    lastError = sourceLabel(endpoint) + " 返回状态码 404";
+                    continue;
                 }
                 if (code != 200) {
                     lastError = sourceLabel(endpoint) + " 返回状态码 " + code
@@ -425,8 +431,12 @@ public final class UpdateChecker {
         dialog.setSize(460, 200);
         dialog.setLocationRelativeTo(owner);
 
-        // 跨线程共享的下载状态: [0]=已下载字节 [1]=总字节
-        final long[] dlState = new long[]{0, -1};
+        // 跨线程共享的下载状态：用 AtomicLong 保证后台下载线程的写入对 EDT 定时器可见
+        // （普通 long[] 缺少内存屏障，进度/速度可能长期停留在旧值）
+        final java.util.concurrent.atomic.AtomicLong downloadedBytes =
+                new java.util.concurrent.atomic.AtomicLong(0);
+        final java.util.concurrent.atomic.AtomicLong totalBytes =
+                new java.util.concurrent.atomic.AtomicLong(-1);
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         // 指向类级 downloadBackgrounded，restoreBackgroundDownload 恢复窗口时能同步清除后台状态
         final AtomicBoolean backgrounded = downloadBackgrounded;
@@ -437,8 +447,8 @@ public final class UpdateChecker {
         final double[] smoothSpeed = new double[]{0};
         final javax.swing.Timer speedTimer = new javax.swing.Timer(500, e -> {
             long now = System.nanoTime();
-            long current = dlState[0];
-            long len = dlState[1];
+            long current = downloadedBytes.get();
+            long len = totalBytes.get();
             if (lastSample[0] == 0) { lastSample[0] = now; lastSample[1] = 0; return; }
             double elapsed = (now - lastSample[0]) / 1_000_000_000.0;
             if (elapsed < 0.1) return;
@@ -494,7 +504,7 @@ public final class UpdateChecker {
                 IOException lastError = null;
 
                 for (String candidateUrl : candidates) {
-                    if (cancelled.get()) return;
+                    if (cancelled.get()) throw new IOException("下载已取消");
                     String source = sourceLabel(candidateUrl);
                     SwingUtilities.invokeLater(() -> {
                         progressBar.setIndeterminate(false);
@@ -510,7 +520,7 @@ public final class UpdateChecker {
                         conn.setRequestMethod("GET");
                         conn.setRequestProperty("User-Agent", USER_AGENT);
                         conn.connect();
-                        if (cancelled.get()) return;
+                        if (cancelled.get()) throw new IOException("下载已取消");
 
                         int code = conn.getResponseCode();
                         if (code != 200) {
@@ -524,7 +534,7 @@ public final class UpdateChecker {
                                 contentLength = Long.parseLong(clHeader.trim());
                             } catch (NumberFormatException ignored) {}
                         }
-                        dlState[1] = contentLength;
+                        totalBytes.set(contentLength);
 
                         try (InputStream raw = conn.getInputStream();
                              PushbackInputStream in = new PushbackInputStream(raw, 2);
@@ -547,7 +557,7 @@ public final class UpdateChecker {
                                 if (cancelled.get()) throw new IOException("下载已取消");
                                 out.write(buffer, 0, n);
                                 total += n;
-                                dlState[0] = total;
+                                downloadedBytes.set(total);
                                 // 节流 UI 更新：距上次刷新 ≥100ms 才 invokeLater，避免淹没 EDT
                                 long now = System.nanoTime();
                                 if (now - lastUiTime < 100_000_000L) continue;
@@ -565,6 +575,11 @@ public final class UpdateChecker {
                                     }
                                 });
                             }
+                            // 完整性校验：服务器声明了长度但连接提前正常结束（未抛异常）时，
+                            // 会得到一个截断的 exe（仍以 MZ 开头），必须视为失败并切换下一个源
+                            if (contentLength > 0 && total < contentLength) {
+                                throw new IOException("下载不完整（" + total + " / " + contentLength + " 字节）");
+                            }
                         }
                         downloaded = true;
                         break;
@@ -575,8 +590,8 @@ public final class UpdateChecker {
                         }
                         lastError = ex;
                         // 重置进度，切换到下一个下载源重新下载
-                        dlState[0] = 0;
-                        dlState[1] = -1;
+                        downloadedBytes.set(0);
+                        totalBytes.set(-1);
                         System.err.println("UpdateChecker: " + source + " 下载失败 - " + ex.getMessage());
                     } finally {
                         connRef[0] = null;

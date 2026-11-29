@@ -119,8 +119,17 @@ public class IPv6SubnetService {
      * IPv6 IP 范围转 CIDR
      */
     public List<SubnetTablePanel.SubnetRow> ipRangeToCidr(String startIp, String endIp) {
-        IPv6Validator.validateAddress(startIp);
-        IPv6Validator.validateAddress(endIp);
+        // 分别归属到起止字段，避免“结束地址格式错误”被提示到起始地址输入框
+        try {
+            IPv6Validator.validateAddress(startIp);
+        } catch (ValidationError e) {
+            throw new ValidationError(ValidationError.Field.IP_START, e.getMessage());
+        }
+        try {
+            IPv6Validator.validateAddress(endIp);
+        } catch (ValidationError e) {
+            throw new ValidationError(ValidationError.Field.IP_END, e.getMessage());
+        }
         List<String> cidrs = IPv6Calculator.ipRangeToCidr(startIp, endIp);
         List<SubnetTablePanel.SubnetRow> rows = new ArrayList<>();
         for (String cidr : cidrs) {

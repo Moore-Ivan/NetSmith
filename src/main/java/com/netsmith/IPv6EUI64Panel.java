@@ -98,19 +98,32 @@ public class IPv6EUI64Panel extends BaseOperationPanel {
                     public String call() throws Exception {
                         // 使用验证后返回的标准化 MAC 地址，避免重复解析
                         String cleanMac = IPv6Validator.validateMacAddress(mac);
-                        
+
+                        // 前缀单独校验：格式/长度错误应归属到“IPv6 前缀”输入框，
+                        // 否则生成阶段的异常会被误标到 MAC 地址上
+                        String[] prefixParts = null;
+                        if (!prefix.isEmpty()) {
+                            prefixParts = IPv6Validator.validateCidr(prefix);
+                            int parsedPrefix = Integer.parseInt(prefixParts[1].trim());
+                            if (parsedPrefix > 64) {
+                                throw new ValidationError(ValidationError.Field.PREFIX,
+                                        "前缀长度必须不大于 64（EUI-64 需要 64 位接口标识）");
+                            }
+                        }
+
                         StringBuilder sb = new StringBuilder();
                         
                         String eui64 = IPv6Calculator.generateEUI64(cleanMac);
                         sb.append("MAC 地址       : ").append(mac).append("\n");
                         sb.append("EUI-64 接口标识: ").append(eui64).append("\n");
                         
-                        if (!prefix.isEmpty()) {
-                            String ipv6 = IPv6Calculator.generateIPv6FromMAC(prefix, cleanMac);
+                        if (prefixParts != null) {
+                            // 传入规范化后的前缀，避免 "地址/ 64" 这类带空格写法在二次解析时失败
+                            String ipv6 = IPv6Calculator.generateIPv6FromMAC(
+                                    prefixParts[0].trim() + "/" + prefixParts[1].trim(), cleanMac);
                             sb.append("完整 IPv6 地址 : ").append(ipv6).append("\n");
                             
-                            String[] prefixParts = prefix.split("/");
-                            int prefixLen = Integer.parseInt(prefixParts[1]);
+                            int prefixLen = Integer.parseInt(prefixParts[1].trim());
                             BigInteger network = IPv6Calculator.parseIPv6(prefixParts[0]);
                             network = IPv6Calculator.getNetworkAddress(network, prefixLen);
                             sb.append("网络前缀       : ").append(IPv6Calculator.formatCompressed(network))

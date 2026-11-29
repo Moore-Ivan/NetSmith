@@ -206,15 +206,7 @@ public class SubnetGUI extends JFrame implements ResultView {
         });
 
         JButton updateBtn = ThemeManager.toolButton("检查更新", "检查是否有新版本 (F9)");
-        updateBtn.addActionListener(e -> {
-            // 若更新下载已转入后台，点击"检查更新"恢复显示下载进度窗口
-            if (UpdateChecker.restoreBackgroundDownload()) {
-                setStatus("已恢复下载进度窗口");
-                return;
-            }
-            setStatus("正在检查更新...");
-            UpdateChecker.checkAsync(SubnetGUI.this, true, SubnetGUI.this::setStatus);
-        });
+        updateBtn.addActionListener(e -> checkForUpdates());
 
         themeBtn = ThemeManager.toolButton("切换到亮色", "切换主题模式：跟随系统 → 亮色 → 暗色（F2）");
         themeBtn.addActionListener(e -> toggleTheme());
@@ -548,8 +540,7 @@ public class SubnetGUI extends JFrame implements ResultView {
         actionMap.put("checkUpdate", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                setStatus("正在检查更新...");
-                UpdateChecker.checkAsync(SubnetGUI.this, true, SubnetGUI.this::setStatus);
+                checkForUpdates();
             }
         });
 
@@ -824,14 +815,16 @@ public class SubnetGUI extends JFrame implements ResultView {
             pb.redirectErrorStream(true);
             p = pb.start();
             closeQuietly(p.getOutputStream()); // 关闭子进程标准输入，避免其等待输入而挂起
-            String output;
-            try (java.io.InputStream in = p.getInputStream()) {
-                output = new String(in.readAllBytes());
-            }
+            // 先等待进程结束（超时则强制终止）再读取输出：
+            // 原实现先 readAllBytes() 再 waitFor，若进程挂起则读取会永久阻塞，2 秒超时形同虚设。
+            // 该命令仅用于 reg query / gsettings get，输出量极小，不会触发管道缓冲区写满死锁。
             if (!p.waitFor(2, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
+                return "";
             }
-            return output;
+            try (java.io.InputStream in = p.getInputStream()) {
+                return new String(in.readAllBytes());
+            }
         } catch (Exception e) {
             return "";
         } finally {
@@ -987,6 +980,20 @@ public class SubnetGUI extends JFrame implements ResultView {
         }
     }
     
+    /**
+     * 检查更新：若有已转入后台的下载窗口则优先恢复显示，
+     * 避免在下载任务占用更新线程时再次发起检查（否则会排队到下载结束后才响应）。
+     * 工具栏按钮与 F9 共用此入口，保证行为一致。
+     */
+    private void checkForUpdates() {
+        if (UpdateChecker.restoreBackgroundDownload()) {
+            setStatus("已恢复下载进度窗口");
+            return;
+        }
+        setStatus("正在检查更新...");
+        UpdateChecker.checkAsync(this, true, this::setStatus);
+    }
+
     private void copyResults() {
         Component visibleComponent = null;
         for (Component c : outputPanel.getComponents()) {

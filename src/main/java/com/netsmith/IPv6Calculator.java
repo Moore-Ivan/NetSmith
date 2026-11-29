@@ -1503,6 +1503,10 @@ public class IPv6Calculator {
      * @return 是否为 IPv4 兼容地址
      */
     public static boolean isIPv4CompatibleAddress(BigInteger addr) {
+        // RFC 4291：IPv4 兼容地址为 ::/96，但明确排除未指定地址 :: 与回环地址 ::1
+        if (addr.equals(BigInteger.ZERO) || addr.equals(BigInteger.ONE)) {
+            return false;
+        }
         BigInteger mask = new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFF00000000", 16);
         return addr.and(mask).equals(BigInteger.ZERO);
     }
@@ -1550,11 +1554,13 @@ public class IPv6Calculator {
             ipv4Long = (ipv4Long << 8) | octet;
         }
         
-        // 构建 IPv6 地址：::ffff: + IPv4 地址
-        BigInteger network = new BigInteger("00000000000000000000FFFF00000000", 16);
-        BigInteger ip = network.or(BigInteger.valueOf(ipv4Long));
-        
-        return formatCompressed(ip);
+        // 输出标准点分形式的 ::ffff:a.b.c.d（与 Javadoc 及 RFC 4291 文本表示一致）；
+        // 若改用 formatCompressed 会得到 ::ffff:c000:201 这类十六进制形式，与界面提示不符
+        return String.format("::ffff:%d.%d.%d.%d",
+                (ipv4Long >> 24) & 0xFF,
+                (ipv4Long >> 16) & 0xFF,
+                (ipv4Long >> 8) & 0xFF,
+                ipv4Long & 0xFF);
     }
 
     /**

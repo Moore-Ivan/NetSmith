@@ -390,14 +390,8 @@ public class SubnetTablePanel extends JPanel {
 
         // 复制当前页数据
         JMenuItem copyCurrentPageItem = new JMenuItem("复制当前页");
-        copyCurrentPageItem.setToolTipText(pagedMode ? "（分页模式下可用）" : "（全部数据）");
-        copyCurrentPageItem.addActionListener(e -> {
-            if (pagedMode) {
-                copyCurrentPageAllColumns();
-            } else {
-                copyAllDataInternal(false);
-            }
-        });
+        copyCurrentPageItem.setToolTipText("复制当前页显示的表格数据");
+        copyCurrentPageItem.addActionListener(e -> copyCurrentPageAllColumns());
         rightClickMenu.add(copyCurrentPageItem);
 
         // 复制 CIDR 列（分页模式下复制当前页）
@@ -470,7 +464,7 @@ public class SubnetTablePanel extends JPanel {
                         JOptionPane.INFORMATION_MESSAGE);
                 }
             } else {
-                copyAllDataInternal(true);
+                copyAllDataInternal();
             }
         });
         rightClickMenu.add(copyAllItem);
@@ -586,7 +580,7 @@ public class SubnetTablePanel extends JPanel {
         }
     }
 
-    private void copyAllDataInternal(boolean showInClipboard) {
+    private void copyAllDataInternal() {
         StringBuilder sb = new StringBuilder();
         for (int col = 0; col < model.getColumnCount(); col++) {
             sb.append(model.getColumnName(col));

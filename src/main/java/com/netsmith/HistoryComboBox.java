@@ -38,7 +38,21 @@ public class HistoryComboBox extends JComboBox<String> {
 
     /** 清除全部历史后的回调：清空下拉项，保留编辑器中用户正在输入的文本 */
     private void onHistoryCleared() {
-        removeAllItems();
+        // removeAllItems() 会把编辑器内容一并清空，先记录再恢复
+        String editorText = getText();
+        programmaticallyUpdating.set(true);
+        try {
+            removeAllItems();
+        } finally {
+            programmaticallyUpdating.set(false);
+        }
+        if (!editorText.isEmpty()
+                && getEditor() != null
+                && getEditor().getEditorComponent() instanceof JTextField editor) {
+            editor.setText(editorText);
+        }
+        // 历史已清空，下次失焦时当前输入应重新写入历史
+        savedValue = "";
     }
     
     private void loadHistory() {
@@ -117,8 +131,11 @@ public class HistoryComboBox extends JComboBox<String> {
             actionListener = null;
         }
         if (focusListener != null) {
-            JTextField editor = (JTextField) getEditor().getEditorComponent();
-            editor.removeFocusListener(focusListener);
+            // 编辑器组件在极端 L&F 下可能不是 JTextField，做类型判断避免 ClassCastException；
+            // 无论是否移除成功都把引用置空，保证重新显示时能对新的编辑器重新注册
+            if (getEditor() != null && getEditor().getEditorComponent() instanceof JTextField editor) {
+                editor.removeFocusListener(focusListener);
+            }
             focusListener = null;
         }
     }

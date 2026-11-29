@@ -105,10 +105,11 @@ public class IPv6RangePanel extends BaseOperationPanel {
                     public void onError(Exception ex) {
                         if (ex instanceof ValidationError) {
                             ValidationError ve = (ValidationError) ex;
-                            if (ve.getField() == ValidationError.Field.IPV6_ADDRESS) {
-                                startError.setError(txtStart, ve.getMessage());
-                            } else {
+                            // IP_END 归属结束地址，其余（IP_START / IPV6_ADDRESS）归属起始地址
+                            if (ve.getField() == ValidationError.Field.IP_END) {
                                 endError.setError(txtEnd, ve.getMessage());
+                            } else {
+                                startError.setError(txtStart, ve.getMessage());
                             }
                         } else {
                             startError.setError(txtStart, ex.getMessage());

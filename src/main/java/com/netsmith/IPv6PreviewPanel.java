@@ -105,6 +105,12 @@ public class IPv6PreviewPanel extends JPanel {
                     ? ThemeManager.errorTint()
                     : UIManager.getColor("Panel.background"));
         }
+        if (networkLabel != null) {
+            // 错误提示使用纯文本，主题切换后需要同步前景色
+            networkLabel.setForeground(showingError
+                    ? ThemeManager.error()
+                    : UIManager.getColor("Label.foreground"));
+        }
     }
 
     /** 添加一行两对"标签: 值"：标签列右对齐、值列左对齐并占满各自列宽 */
@@ -231,11 +237,10 @@ public class IPv6PreviewPanel extends JPanel {
 
     private void showError(String message) {
         showingError = true;
-        Color error = ThemeManager.error();
-        networkLabel.setForeground(error);
-        networkLabel.setText("<html><span style='color:#"
-                + String.format("%06x", error.getRGB() & 0xFFFFFF) + ";'>"
-                + message + "</span></html>");
+        // 直接使用纯文本 + 前景色，而不是内嵌颜色的 HTML：
+        // 切换主题后颜色能随 updateUI 刷新，且错误文案中的 "<" 等字符不会被当作 HTML 解析
+        networkLabel.setForeground(ThemeManager.error());
+        networkLabel.setText(message);
         prefixLabel.setText("---");
         maskLabel.setText("---");
         firstAddrLabel.setText("---");

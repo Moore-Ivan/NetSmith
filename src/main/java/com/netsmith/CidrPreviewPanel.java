@@ -79,7 +79,14 @@ public class CidrPreviewPanel extends JPanel {
     }
     
     private JLabel createValueLabel() {
-        JLabel label = new JLabel("---");
+        // 错误提示含中文，等宽字体无中文字形；按内容回退界面字体，避免错误文案显示为方块
+        JLabel label = new JLabel("---") {
+            @Override
+            public void setText(String text) {
+                super.setText(text);
+                setFont(ThemeManager.monoBoldOrUiFont(text));
+            }
+        };
         label.setFont(ThemeManager.monoBoldFont());
         return label;
     }
@@ -199,11 +206,10 @@ public class CidrPreviewPanel extends JPanel {
     
     private void showError(String message) {
         showingError = true;
-        Color error = ThemeManager.error();
-        networkLabel.setForeground(error);
-        networkLabel.setText("<html><span style='color:#"
-                + String.format("%06x", error.getRGB() & 0xFFFFFF) + ";'>"
-                + message + "</span></html>");
+        // 直接使用纯文本 + 前景色，而不是内嵌颜色的 HTML：
+        // 切换主题后颜色能随 updateUI 刷新，且错误文案中的 "<" 等字符不会被当作 HTML 解析
+        networkLabel.setForeground(ThemeManager.error());
+        networkLabel.setText(message);
         maskLabel.setText("---");
         wildcardLabel.setText("---");
         hostCountLabel.setText("---");
